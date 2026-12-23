@@ -1,0 +1,145 @@
+name: Personal SmartTube release
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: personal-smarttube-stable
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository_owner == 'a-usov'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Find latest official stable release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/yuliskov/SmartTube/releases/latest > "$RUNNER_TEMP/upstream-release.json"
+          tag=$(jq -er '.tag_name | select(test("^[0-9]+\\.[0-9]+s$"))' "$RUNNER_TEMP/upstream-release.json")
+          release_tag="personal-$tag"
+          existing=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isDraft)
+          if jq -e --arg tag "$release_tag" 'any(.[]; .tagName == $tag and (.isDraft | not))' <<< "$existing" >/dev/null; then
+            echo "Latest stable release $tag has already been built."
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo 'build=true' >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout build scripts
+        if: steps.upstream.outputs.build == 'true'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          path: personal
+          persist-credentials: false
+
+      - name: Checkout official release source
+        if: steps.upstream.outputs.build == 'true'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: yuliskov/SmartTube
+          ref: refs/tags/${{ steps.upstream.outputs.tag }}
+          path: source
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Apply local watch history patch
+        if: steps.upstream.outputs.build == 'true'
+        id: patch
+        working-directory: source
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin refs/pull/6315/head
+          patch=$(git rev-parse FETCH_HEAD)
+          echo "sha=$patch" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if ! git merge-base --is-ancestor "$patch" HEAD; then
+            git -c user.name='SmartTube personal build' -c user.email='actions@users.noreply.github.com' cherry-pick --empty=drop "$patch"
+          fi
+          git submodule update --init --recursive
+          python3 ../personal/scripts/personal_update.py configure --source . --repo "$GITHUB_REPOSITORY"
+          chmod +x gradlew
+
+      - name: Install Java
+        if: steps.upstream.outputs.build == 'true'
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Run watch history regression tests
+        if: steps.upstream.outputs.build == 'true'
+        working-directory: source
+        run: ./gradlew :common:testStbetaDebugUnitTest --tests '*VideoGroupTest'
+
+      - name: Build personal signed stable APKs
+        if: steps.upstream.outputs.build == 'true'
+        working-directory: source
+        env:
+          KEYSTORE: ${{ secrets.SMARTTUBE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SMARTTUBE_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${KEYSTORE:?Missing SMARTTUBE_KEYSTORE_BASE64 secret}"
+          : "${KEYSTORE_PASSWORD:?Missing SMARTTUBE_KEYSTORE_PASSWORD secret}"
+          umask 077
+          keystore="$RUNNER_TEMP/smarttube-personal.p12"
+          trap 'rm -f "$keystore" keystore.properties' EXIT
+          base64 --decode <<< "$KEYSTORE" > "$keystore"
+          cat > keystore.properties <<PROPERTIES
+          storeFile=$keystore
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=smarttube-personal
+          keyPassword=$KEYSTORE_PASSWORD
+          PROPERTIES
+          unset KEYSTORE KEYSTORE_PASSWORD
+          ./gradlew :smarttubetv:assembleStstableRelease
+
+      - name: Verify APK certificates and generate update manifest
+        if: steps.upstream.outputs.build == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.upstream.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          test -n "$apksigner"
+          mkdir -p "$RUNNER_TEMP/personal-release"
+          for apk in source/smarttubetv/build/outputs/apk/ststable/release/*.apk; do
+            "$apksigner" verify --print-certs "$apk" | tee "$RUNNER_TEMP/certificate.txt"
+            grep -F 'Signer #1 certificate SHA-256 digest: 33c719e5d3efedac861db5cd549ca5eba5975eac09d8b2f22e01c2625b23f6a9' "$RUNNER_TEMP/certificate.txt"
+            cp "$apk" "$RUNNER_TEMP/personal-release/"
+          done
+          curl --fail --location --retry 3 'https://github.com/yuliskov/SmartTube/releases/download/latest/smarttube_stable2.json' -o "$RUNNER_TEMP/upstream-manifest.json"
+          python3 personal/scripts/personal_update.py manifest \
+            --source source --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
+            --template "$RUNNER_TEMP/upstream-manifest.json" --assets "$RUNNER_TEMP/personal-release"
+
+      - name: Publish complete release
+        if: steps.upstream.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.upstream.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+          UPSTREAM_SHA: ${{ steps.patch.outputs.upstream_sha }}
+          PATCH_SHA: ${{ steps.patch.outputs.sha }}
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/notes.txt"
+          printf 'Personal build of upstream SmartTube %s with PR #6315 (local watch history filtering).\n\nUpstream commit: %s\nPatch commit: %s\n\n' "$UPSTREAM_TAG" "$UPSTREAM_SHA" "$PATCH_SHA" > "$notes"
+          jq -r '.body // ""' "$RUNNER_TEMP/upstream-release.json" >> "$notes"
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "SmartTube $UPSTREAM_TAG (personal)" --notes-file "$notes"
+          fi
+          gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/personal-release/"* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest --notes-file "$notes"
