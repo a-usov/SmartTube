@@ -71,17 +71,24 @@ jobs:
           python3 ../personal/scripts/personal_update.py configure --source . --repo "$GITHUB_REPOSITORY"
           chmod +x gradlew
 
-      - name: Install Java
+      - name: Install Java 11 for regression tests
         if: steps.upstream.outputs.build == 'true'
         uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '11'
 
       - name: Run watch history regression tests
         if: steps.upstream.outputs.build == 'true'
         working-directory: source
         run: ./gradlew :common:testStbetaDebugUnitTest --tests '*VideoGroupTest'
+
+      - name: Install Java 17 for release build
+        if: steps.upstream.outputs.build == 'true'
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        with:
+          distribution: temurin
+          java-version: '17'
 
       - name: Build personal signed stable APKs
         if: steps.upstream.outputs.build == 'true'
