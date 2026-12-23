@@ -124,7 +124,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/personal-release"
           for apk in source/smarttubetv/build/outputs/apk/ststable/release/*.apk; do
             "$apksigner" verify --print-certs "$apk" | tee "$RUNNER_TEMP/certificate.txt"
-            grep -F 'Signer #1 certificate SHA-256 digest: 33c719e5d3efedac861db5cd549ca5eba5975eac09d8b2f22e01c2625b23f6a9' "$RUNNER_TEMP/certificate.txt"
+            fingerprint=$(awk '/certificate SHA-256 digest:/ { print $NF }' "$RUNNER_TEMP/certificate.txt" | sort -u)
+            test "$fingerprint" = '33c719e5d3efedac861db5cd549ca5eba5975eac09d8b2f22e01c2625b23f6a9'
             cp "$apk" "$RUNNER_TEMP/personal-release/"
           done
           curl --fail --location --retry 3 'https://github.com/yuliskov/SmartTube/releases/download/latest/smarttube_stable2.json' -o "$RUNNER_TEMP/upstream-manifest.json"
