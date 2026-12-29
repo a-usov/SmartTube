@@ -60,7 +60,7 @@ jobs:
         working-directory: source
         run: |
           set -euo pipefail
-          git fetch --no-tags origin refs/pull/6315/head
+          git fetch --no-tags "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/personal/watch-history
           patch=$(git rev-parse FETCH_HEAD)
           echo "sha=$patch" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -78,10 +78,10 @@ jobs:
           distribution: temurin
           java-version: '11'
 
-      - name: Run watch history regression tests
+      - name: Run video-group regression tests
         if: steps.upstream.outputs.build == 'true'
         working-directory: source
-        run: ./gradlew :common:testStbetaDebugUnitTest --tests '*VideoGroupTest'
+        run: ./gradlew :common:testStbetaDebugUnitTest --tests '*VideoGroupTest' --tests '*VideoGroupWatchHistoryTest'
 
       - name: Install Java 17 for release build
         if: steps.upstream.outputs.build == 'true'
